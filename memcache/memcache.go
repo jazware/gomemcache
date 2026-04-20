@@ -71,7 +71,21 @@ const (
 	// DefaultMaxIdleConns is the default maximum number of idle connections
 	// kept for any single address.
 	DefaultMaxIdleConns = 2
+
+	// DefaultWriteBufferSize is the default size of the per-connection
+	// bufio.Writer. Larger buffers reduce syscall overhead when pipelining
+	// many small commands over one connection.
+	DefaultWriteBufferSize = 16 << 10
+
+	// DefaultReadBufferSize is the default size of the per-connection
+	// bufio.Reader. Larger buffers reduce the number of recv syscalls when
+	// a pipelined batch's responses arrive back-to-back.
+	DefaultReadBufferSize = 16 << 10
 )
+
+// ErrPipelineAlreadyExecuted is returned when Pipeline.Execute is called
+// more than once on the same Pipeline.
+var ErrPipelineAlreadyExecuted = errors.New("memcache: pipeline already executed")
 
 const buffered = 8 // arbitrary buffered channel size, for readability
 
@@ -152,6 +166,18 @@ type Client struct {
 	// Consider your expected traffic rates and latency carefully. This should
 	// be set to a number higher than your peak parallel requests.
 	MaxIdleConns int
+
+	// WriteBufferSize sets the size (bytes) of the bufio.Writer wrapping each
+	// server connection. If zero or negative, DefaultWriteBufferSize is used.
+	// Increase this when pipelining large batches of commands to amortize
+	// syscall overhead; the kernel-side TCP buffers apply independently.
+	WriteBufferSize int
+
+	// ReadBufferSize sets the size (bytes) of the bufio.Reader wrapping each
+	// server connection. If zero or negative, DefaultReadBufferSize is used.
+	// Increase this when pipelining so a batch's responses can usually be
+	// drained with a single recv syscall.
+	ReadBufferSize int
 
 	selector ServerSelector
 
@@ -255,6 +281,20 @@ func (c *Client) maxIdleConns() int {
 	return DefaultMaxIdleConns
 }
 
+func (c *Client) writeBufferSize() int {
+	if c.WriteBufferSize > 0 {
+		return c.WriteBufferSize
+	}
+	return DefaultWriteBufferSize
+}
+
+func (c *Client) readBufferSize() int {
+	if c.ReadBufferSize > 0 {
+		return c.ReadBufferSize
+	}
+	return DefaultReadBufferSize
+}
+
 // ConnectTimeoutError is the error type used when it takes
 // too long to connect to the desired host. This level of
 // detail can generally be ignored.
@@ -303,8 +343,11 @@ func (c *Client) getConn(addr net.Addr) (*conn, error) {
 	cn = &conn{
 		nc:   nc,
 		addr: addr,
-		rw:   bufio.NewReadWriter(bufio.NewReader(nc), bufio.NewWriter(nc)),
-		c:    c,
+		rw: bufio.NewReadWriter(
+			bufio.NewReaderSize(nc, c.readBufferSize()),
+			bufio.NewWriterSize(nc, c.writeBufferSize()),
+		),
+		c: c,
 	}
 	cn.extendDeadline()
 	return cn, nil
@@ -846,4 +889,123 @@ func (c *Client) Close() error {
 	}
 	c.freeconn = nil
 	return ret
+}
+
+// Write-only protocol helpers. Each emits bytes to w without flushing and
+// without reading any response. Used by the pipeline path so multiple commands
+// can be queued on a single bufio.Writer before a single Flush.
+
+func writeStorageCmd(w *bufio.Writer, verb string, item *Item) error {
+	var err error
+	if verb == "cas" {
+		_, err = fmt.Fprintf(w, "%s %s %d %d %d %d\r\n",
+			verb, item.Key, item.Flags, item.Expiration, len(item.Value), item.CasID)
+	} else {
+		_, err = fmt.Fprintf(w, "%s %s %d %d %d\r\n",
+			verb, item.Key, item.Flags, item.Expiration, len(item.Value))
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = w.Write(item.Value); err != nil {
+		return err
+	}
+	_, err = w.Write(crlf)
+	return err
+}
+
+func writeGetsCmd(w *bufio.Writer, keys []string) error {
+	_, err := fmt.Fprintf(w, "gets %s\r\n", strings.Join(keys, " "))
+	return err
+}
+
+func writeGatCmd(w *bufio.Writer, exp int32, key string) error {
+	_, err := fmt.Fprintf(w, "gat %d %s\r\n", exp, key)
+	return err
+}
+
+func writeDeleteCmd(w *bufio.Writer, key string) error {
+	_, err := fmt.Fprintf(w, "delete %s\r\n", key)
+	return err
+}
+
+func writeTouchCmd(w *bufio.Writer, key string, exp int32) error {
+	_, err := fmt.Fprintf(w, "touch %s %d\r\n", key, exp)
+	return err
+}
+
+func writeIncrDecrCmd(w *bufio.Writer, verb, key string, delta uint64) error {
+	_, err := fmt.Fprintf(w, "%s %s %d\r\n", verb, key, delta)
+	return err
+}
+
+// Read-only protocol helpers. Each consumes exactly one command's worth of
+// response from r. The caller is responsible for extending the connection's
+// deadline before invoking these when needed.
+
+func readStorageResp(r *bufio.Reader) error {
+	line, err := r.ReadSlice('\n')
+	if err != nil {
+		return err
+	}
+	switch {
+	case bytes.Equal(line, resultStored):
+		return nil
+	case bytes.Equal(line, resultNotStored):
+		return ErrNotStored
+	case bytes.Equal(line, resultExists):
+		return ErrCASConflict
+	case bytes.Equal(line, resultNotFound):
+		return ErrCacheMiss
+	}
+	return fmt.Errorf("memcache: unexpected response line from storage cmd: %q", string(line))
+}
+
+func readDeleteResp(r *bufio.Reader) error {
+	line, err := r.ReadSlice('\n')
+	if err != nil {
+		return err
+	}
+	switch {
+	case bytes.Equal(line, resultDeleted):
+		return nil
+	case bytes.Equal(line, resultNotFound):
+		return ErrCacheMiss
+	}
+	return fmt.Errorf("memcache: unexpected response line from delete: %q", string(line))
+}
+
+func readTouchResp(r *bufio.Reader) error {
+	line, err := r.ReadSlice('\n')
+	if err != nil {
+		return err
+	}
+	switch {
+	case bytes.Equal(line, resultTouched):
+		return nil
+	case bytes.Equal(line, resultNotFound):
+		return ErrCacheMiss
+	}
+	return fmt.Errorf("memcache: unexpected response line from touch: %q", string(line))
+}
+
+func readIncrDecrResp(r *bufio.Reader) (uint64, error) {
+	line, err := r.ReadSlice('\n')
+	if err != nil {
+		return 0, err
+	}
+	if len(line) < 2 {
+		return 0, fmt.Errorf("memcache: unexpected response line from incr/decr: %q", string(line))
+	}
+	switch {
+	case bytes.Equal(line, resultNotFound):
+		return 0, ErrCacheMiss
+	case bytes.HasPrefix(line, resultClientErrorPrefix):
+		if len(line) < len(resultClientErrorPrefix)+2 {
+			return 0, fmt.Errorf("memcache: malformed CLIENT_ERROR: %q", string(line))
+		}
+		errMsg := line[len(resultClientErrorPrefix) : len(line)-2]
+		return 0, errors.New("memcache: client error: " + string(errMsg))
+	}
+	return strconv.ParseUint(string(line[:len(line)-2]), 10, 64)
 }
